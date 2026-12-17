@@ -1,0 +1,45 @@
+# embody-ios-ci
+
+Status: active (POC, TE-37097 ecosystem work)
+
+## Goal
+Use TestMu Embody as an iOS CI runner: build an app with Xcode on an Embody Mac, run its unit and UI tests on the
+iOS Simulator there, then smoke-test the same build on a real iPhone, all from a cheap orchestrator (laptop or an
+ubuntu GitHub runner). Target: a GitHub Action (`uses: testmuai/embody-ios-ci@v1`).
+
+## Stack
+- `app/`: sample SwiftUI app "Embody Notes" (sign in, add a note), XcodeGen `project.yml`, 4 unit tests, 1 UI test.
+  Bundle `com.testmuai.embody.notes`, iOS 17+. Accessibility ids: email, password, signIn, newNote, addNote, signOut.
+- `ci/embody-ios-ci.sh`: the pipeline over the `lt-agent` CLI (agent-infra-mcp `packages/cli`, not on npm yet).
+- `ci/smoke-steps.json`: the agentic smoke test (act steps), shared by Simulator and iPhone.
+
+## Commands
+```bash
+cd app && xcodegen generate                       # regenerate EmbodyNotes.xcodeproj after editing project.yml
+export LT_AGENT="node ~/work/wt/agent-infra-mcp/TE-37097-directory-endpoint/packages/cli/dist/main.js"
+export AGENT_INFRA_API_URL=https://stage-embody-api.lambdatestinternal.com LT_USERNAME=… LT_ACCESS_KEY=…
+EMBODY_APP_UPLOAD_URL=<stage realDevice upload URL> ci/embody-ios-ci.sh
+```
+
+## Proven (2026-12-17, stage, by hand through the embody-stage MCP tools; lease lse-desktop-macos-01MA1F1XC242W8NG501QBN6E5X)
+- macos-tahoe lease: ready in 0.2 s (hot pool); macOS 26.4, Xcode 26.2, iOS 26.0/26.2 runtimes, 7 CPU, 8 GB, 18 GB free,
+  git, github.com reachable, no Homebrew/XcodeGen, 0 signing identities. The project is generated locally (format 77
+  opens in Xcode 26.2).
+- Source upload: file_transfer push of a 7.7 KB tarball.
+- `xcodebuild build-for-testing` (Simulator, iPhone 17 Pro iOS 26.2, CODE_SIGNING_ALLOWED=NO): 11 s.
+- `xcodebuild archive` unsigned + Payload zip: 5 s, EmbodyNotes.ipa 22 KB, arm64, MinimumOSVersion 17.0, unsigned.
+- `xcodebuild test-without-building`: 4 unit + 1 UI test passed, 108 s including the Simulator cold boot.
+- MCP simulator boot/install/launch + act with target simulator: signed in and added a note; `look` showed it.
+- file_transfer pull of the IPA back (out/EmbodyNotes.ipa).
+
+## Open / not proven
+- Real iPhone: needs the IPA in LambdaTest app storage (lt://) or a public https URL; the upload needs the user's key.
+  Not yet run. Unknown: whether the resigner accepts an UNSIGNED IPA (fallback: dev cert + profile as CI secrets,
+  imported into a temp keychain on the Mac lease).
+- Stage realDevice upload URL to confirm (prod: https://manual-api.lambdatest.com/app/upload/realDevice).
+- ci/embody-ios-ci.sh not run end to end yet (needs credentials).
+
+## Findings for Embody
+- lt-agent `act` / `wait-for` have no `--target simulator` (the MCP tools have it): a CLI gap for CI use.
+- MCP `act` with target simulator: the "changed" diff lists the macOS desktop tree, not the Simulator's (look is right).
+- Idle timeout: create the build lease with --idle 1800 so a long xcodebuild cannot idle it out.
