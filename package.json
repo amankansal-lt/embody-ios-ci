@@ -1,8 +1,0 @@
-{
-  "name": "embody-ios-ci",
-  "private": true,
-  "type": "module",
-  "scripts": { "ci": "node ci/pipeline.mjs" },
-  "dependencies": { "@testmuai/embody-sdk": "^0.1.0" },
-  "engines": { "node": ">=20" }
-}

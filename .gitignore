@@ -1,7 +1,4 @@
-*.xcodeproj/xcuserdata/
-*.xcodeproj/project.xcworkspace/xcuserdata/
-build/
-out/
+.embody/
 node_modules/
-*.xcresult
 out/
+app.tgz

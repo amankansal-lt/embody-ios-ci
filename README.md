@@ -9,10 +9,13 @@ On every PR it:
 3. runs the XCTest suite on the iOS Simulator,
 4. archives an IPA,
 5. drives the app like a user (sign in, add a note) and records a video,
-6. releases the Mac and posts a summary table on the run.
+6. checks a real iPhone Duo in four postures (fold, unfold, rotate), with a screenshot of each,
+7. releases the Mac and posts a summary table on the run.
 
 ## Setup
 Repo secrets: `LT_USERNAME`, `LT_ACCESS_KEY` (your TestMu / LambdaTest credentials).
-Optional repo variables: `EMBODY_API_URL` (empty = prod), `IPHONE_APP` (`lt://` or https IPA for a real-iPhone smoke test).
+Optional repo variables: `EMBODY_API_URL` (empty = prod), `IPHONE_APP` (`lt://` or https IPA, installed on the real iPhone),
+`DUO_CHECK` (`false` to skip the real iPhone Duo check: folded/unfolded, portrait/landscape, a screenshot each).
 
-Run locally: `npm install && LT_USERNAME=… LT_ACCESS_KEY=… npm run ci`
+Everything is in `.github/workflows/embody-ios.yml`: each stage is its own step, driving the lease through the
+SDK. The lease id passes between steps in `GITHUB_ENV`, and the last step always releases the Mac.

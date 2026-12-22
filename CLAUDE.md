@@ -10,10 +10,11 @@ ubuntu GitHub runner). Target: a GitHub Action (`uses: testmuai/embody-ios-ci@v1
 ## Stack
 - `app/`: sample SwiftUI app "Embody Notes" (sign in, add a note), XcodeGen `project.yml`, 4 unit tests, 1 UI test.
   Bundle `com.testmuai.embody.notes`, iOS 17+. Accessibility ids: email, password, signIn, newNote, addNote, signOut.
-- `ci/pipeline.mjs`: the pipeline on the published `@testmuai/embody-sdk` (`npm run ci`). Runs from an ubuntu GitHub runner.
-- `.github/workflows/embody-ios.yml`: the workflow (secrets LT_USERNAME / LT_ACCESS_KEY; vars EMBODY_API_URL, IPHONE_APP).
-- `ci/embody-ios-ci.sh`: older version over the `lt-agent` CLI (superseded).
-- `ci/smoke-steps.json`: the agentic smoke test (act steps), shared by Simulator and iPhone.
+- `.github/workflows/embody-ios.yml`: the whole pipeline. One `embody` helper command is written in the first step
+  (lease, run, put, get, smoke, duo, release); every other step is one readable line. Earlier: on `@testmuai/embody-sdk@0.1.0` (secrets
+  LT_USERNAME / LT_ACCESS_KEY; vars EMBODY_API_URL, IPHONE_APP). Smoke steps are in its `SMOKE_STEPS` env.
+- Repo: https://github.com/amankansal-lt/embody-ios-ci (private, default branch master).
+- Local test of the YAML: `~/work/scratch/embody-ios-ci-local/run.py <repo> <api url>` with EMBODY_TOKEN set.
 
 ## Commands
 ```bash
@@ -40,6 +41,15 @@ EMBODY_APP_UPLOAD_URL=<stage realDevice upload URL> ci/embody-ios-ci.sh
 - Trial leases are capped at ttl 1800 s (ttl_seconds must be between 60 and 1800).
 - SDK finding: `ui.act` on a Mac/Simulator only takes SDK steps ({tap:'@e3'}, {fill:[ref,text]}), not selectors;
   the pipeline resolves `id=` selectors itself from `ui.snapshot` (ref.id).
+
+- 2026-12-22: the all-YAML workflow, run step by step by run.py on stage: all green (lease lse-desktop-macos-01MAF2CHVFPRHQP5DJ054SGFSA).
+- Empty repo variables arrive as "" and the SDK reads EMBODY_API_URL with ??: "" breaks it. The YAML defaults it with ||.
+
+- 2026-12-22 minimal YAML on stage: all green. Recording starts at lease, video URL printed at release as a `::notice`
+  (228 s MP4); dashboard link printed at lease. No `viewer_url` came back on stage. Duo is skipped on a free trial (NOT_IN_PLAN).
+- Gotchas found: quote remote `~/…` paths (the runner's shell expands them); an extensionless ESM helper runs as CommonJS
+  under a parent package.json with "type": "commonjs" and exits 0 silently, so `.embody/package.json` says "type": "module".
+- First GitHub run (prod, run 51083262768): lease, build and XCTest succeeded; cancelled at the archive step by a newer push.
 
 ## Open / not proven
 - Real iPhone: needs the IPA in LambdaTest app storage (lt://) or a public https URL; the upload needs the user's key.

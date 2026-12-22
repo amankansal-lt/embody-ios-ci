@@ -1,37 +1,187 @@
 name: iOS CI on TestMu Embody
 
+# The GitHub runner only orchestrates. Xcode, the iOS Simulator and the real iPhone are TestMu Embody machines.
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
-concurrency:
-  group: embody-ios-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  LT_USERNAME: ${{ secrets.LT_USERNAME }}
+  LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
+  EMBODY_API_URL: ${{ vars.EMBODY_API_URL || 'https://embody-api.lambdatest.com' }}
+  EMBODY_DASHBOARD_URL: ${{ vars.EMBODY_DASHBOARD_URL || 'https://embody.lambdatest.com' }}
+  APP_UPLOAD_URL: ${{ vars.APP_UPLOAD_URL || 'https://manual-api.lambdatest.com/app/upload/realDevice' }}
+  XCODEBUILD: cd ~/ci/app && xcodebuild -scheme EmbodyNotes -derivedDataPath ~/ci/dd CODE_SIGNING_ALLOWED=NO -quiet
+  SIMULATOR: -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 
 jobs:
-  build-and-test:
-    # The runner only orchestrates: Xcode, the Simulator and the iPhone are Embody machines.
+  ios:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci || npm install
-      - name: Build on a cloud Mac, test on the iOS Simulator, agentic smoke test
-        env:
-          LT_USERNAME: ${{ secrets.LT_USERNAME }}
-          LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
-          EMBODY_API_URL: ${{ vars.EMBODY_API_URL }}   # empty = prod (https://embody-api.lambdatest.com)
-          IPHONE_APP: ${{ vars.IPHONE_APP }}           # optional lt:// or https IPA for a real-iPhone smoke test
-        run: npm run ci
-      - name: Keep the IPA, screenshot and summary
+        with: { node-version: 22 }
+
+      - name: Install the embody command
+        run: |
+          mkdir -p .embody/bin out && echo '{"type": "module"}' > .embody/package.json
+          npm install --prefix .embody --no-save --silent @testmuai/embody-sdk@0.1.0
+          cat > .embody/bin/embody <<'EOF'
+          #!/usr/bin/env node
+          // embody lease <template> [device] | run <cmd> | put <file> <path> | get <path> <file> | smoke | duo | release
+          import { createRequire } from 'node:module';
+          import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+          const { Client } = await import(createRequire(import.meta.url).resolve('@testmuai/embody-sdk'));
+          const client = new Client();
+          const [cmd, a, b] = process.argv.slice(2);
+          const env = process.env, note = (line) => appendFileSync(env.GITHUB_STEP_SUMMARY, line + '\n');
+          const mac = () => client.leases.get(env.LEASE_ID);
+          // Shows a link on the run page (annotation), in the log and in the job summary.
+          const link = (title, url) => {
+            console.log(`::notice title=${title}::${url}`);
+            note(`| ${title} | ${url} |`);
+          };
+          // Starts the screen recording and prints the lease's dashboard and live-view links.
+          const opened = async (m, title) => {
+            await m.startRecording().catch((e) => console.log(`recording not started: ${e.message}`));
+            link(`${title} dashboard`, `${env.EMBODY_DASHBOARD_URL}/sessions?session=${m.id}`);
+            const view = (await m.refresh()).view;
+            if (view.viewer_url) link(`${title} live view (1 h)`, view.viewer_url);
+          };
+          // Stops the recording, prints the video link, then releases.
+          const close = async (m, title) => {
+            const video = await m.stopRecording().catch(() => undefined);
+            if (video?.url) link(`${title} video (${Math.round(video.seconds)} s)`, video.url);
+            await m.release();
+          };
+          const run = async (m, c) => {
+            const r = await m.process.exec(c, { timeoutSeconds: 1500 });
+            process.stdout.write(r.stdout + r.stderr);
+            if (r.exit_code !== 0) process.exit(r.exit_code || 1);
+            return r.stdout;
+          };
+          const home = async (m, p) => p.replace(/^~/, (await run(m, 'printf %s "$HOME"')));
+          const tap = async (m, id, target) => {
+            const ref = (await m.ui.snapshot({ target })).refs.find((r) => r.id === id);
+            if (!ref) throw new Error(`no element id=${id}`);
+            if (m.kind === 'real-ios') return m.ui.act([{ tap: ref.ref }]);  // the phone resolves its own refs
+            const [x1, y1, x2, y2] = ref.bounds;
+            await m.input.tap(Math.round((x1 + x2) / 2), Math.round((y1 + y2) / 2), { target });
+          };
+          // Puts the IPA in LambdaTest app storage; real phones install its lt:// id (re-signed for the phone).
+          const uploadApp = async (file) => {
+            const form = new FormData();
+            form.append('appFile', new Blob([readFileSync(file)]), 'EmbodyNotes.ipa');
+            form.append('name', `EmbodyNotes ${env.GITHUB_SHA?.slice(0, 7) ?? ''}`);
+            const auth = Buffer.from(`${env.LT_USERNAME}:${env.LT_ACCESS_KEY}`).toString('base64');
+            const res = await fetch(env.APP_UPLOAD_URL, { method: 'POST', headers: { authorization: `Basic ${auth}` }, body: form });
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok || !body.app_url) throw new Error(`app upload: HTTP ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
+            return body.app_url;
+          };
+          const signInAndAddNote = async (m, target) => {
+            for (const [id, text] of [['email', 'dev@testmu.ai'], ['password', 'secret1'], ['signIn'],
+                                      ['newNote', 'Built and tested on Embody'], ['addNote']]) {
+              await tap(m, id, target);
+              if (text) await m.input.type(text, { target });
+            }
+            return (await m.ui.wait({ text: 'Built and tested on Embody', timeout_ms: 10000 }, { target })).ok;
+          };
+
+          if (cmd === 'lease') {
+            const m = await client.leases.create({ template: a, ttlSeconds: 1800, idleTimeoutSeconds: 1200,
+              name: `ci ${env.GITHUB_REPOSITORY} #${env.GITHUB_RUN_NUMBER}` });
+            appendFileSync(env.GITHUB_ENV, `LEASE_ID=${m.id}\n`);
+            note(`## TestMu Embody\n\n| | |\n|---|---|\n| Cloud Mac | ${m.id} |`);
+            await opened(m, 'Cloud Mac');
+          } else if (cmd === 'run') {
+            await run(await mac(), a);
+          } else if (cmd === 'put') {
+            const m = await mac();
+            await m.fs.write(await home(m, b), readFileSync(a));
+          } else if (cmd === 'get') {
+            const m = await mac();
+            writeFileSync(b, await m.fs.read(await home(m, a)));
+          } else if (cmd === 'smoke') {
+            const m = await mac();
+            const sim = await m.simulator.boot({ device: 'iPhone 17 Pro' });
+            await m.simulator.install(await home(m, '~/ci/dd/Build/Products/Debug-iphonesimulator/EmbodyNotes.app'));
+            await m.simulator.launch('com.testmuai.embody.notes');
+            await m.ui.wait({ text: 'Sign in', timeout_ms: 15000 }, { target: 'simulator' });
+            const ok = await signInAndAddNote(m, 'simulator');
+            writeFileSync('out/simulator.jpg', (await m.screen.screenshot({ target: 'simulator' })).data);
+            note(`| Smoke test, ${sim.name} iOS ${sim.os_version} | ${ok ? 'Passed' : 'Failed'} |`);
+            if (!ok) process.exit(1);
+          } else if (cmd === 'duo') {
+            const app = await uploadApp('out/EmbodyNotes.ipa');
+            console.log(`uploaded the IPA: ${app}`);
+            const phone = await client.leases.create({ template: 'real-ios', device: 'iPhone Duo', app, ttlSeconds: 900,
+              name: `ci duo ${env.GITHUB_REPOSITORY} #${env.GITHUB_RUN_NUMBER}` })
+              .catch((e) => { if (e.code !== 'NOT_IN_PLAN') throw e; });
+            if (!phone) { note('| Real iPhone Duo | Skipped: not in your plan |'); process.exit(0); }
+            await opened(phone, 'iPhone Duo');
+            try {
+              await phone.apps.launch('com.testmuai.embody.notes');
+              await phone.ui.wait({ text: 'Sign in', timeout_ms: 20000 });
+              const ok = await signInAndAddNote(phone);
+              writeFileSync('out/duo-app.jpg', (await phone.screen.screenshot()).data);
+              note(`| App on a real iPhone Duo iOS ${phone.view.os_version ?? ''} | ${ok ? 'Passed' : 'Failed'} |`);
+              if (!ok) process.exitCode = 1;
+              // Fold only where the lease says the phone can (capabilities.fold); rotation everywhere.
+              const folds = phone.capabilities.fold ? ['folded', 'unfolded'] : [undefined];
+              if (!phone.capabilities.fold) note('| Real iPhone Duo, fold | Not available on this server yet |');
+              for (const fold of folds) for (const orientation of ['portrait', 'landscape', 'portrait']) {
+                const got = await phone.screen.setPosture(fold ? { fold, orientation } : { orientation });
+                await new Promise((r) => setTimeout(r, 1500));
+                const name = [fold, orientation].filter(Boolean).join(' ');
+                writeFileSync(`out/duo-${name.replace(' ', '-')}.jpg`, (await phone.screen.screenshot()).data);
+                const ok = got.orientation === orientation && (!fold || got.fold === fold);
+                note(`| App on the Duo, ${name} | ${ok ? 'Passed' : 'Failed'} |`);
+                if (!ok) process.exitCode = 1;
+              }
+            } finally { await close(phone, 'iPhone Duo'); }
+          } else if (cmd === 'release') {
+            await close(await mac(), 'Cloud Mac');
+          }
+          EOF
+          chmod +x .embody/bin/embody && echo "$PWD/.embody/bin" >> "$GITHUB_PATH"
+
+      - name: Lease a cloud Mac
+        run: embody lease macos-tahoe
+
+      - name: Upload the source
+        run: |
+          tar -czf app.tgz app
+          embody run 'rm -rf ~/ci && mkdir ~/ci'
+          embody put app.tgz '~/ci/app.tgz'
+          embody run 'cd ~/ci && tar -xzf app.tgz'
+
+      - name: Build
+        run: embody run "$XCODEBUILD $SIMULATOR build-for-testing"
+
+      - name: Unit and UI tests on the iOS Simulator
+        run: embody run "$XCODEBUILD $SIMULATOR test-without-building"
+
+      - name: Archive the IPA
+        run: |
+          embody run "$XCODEBUILD -configuration Release -destination generic/platform=iOS -archivePath ~/ci/app.xcarchive archive"
+          embody run 'cd ~/ci && mkdir -p Payload && cp -R app.xcarchive/Products/Applications/EmbodyNotes.app Payload/ && zip -qry app.ipa Payload'
+          embody get '~/ci/app.ipa' out/EmbodyNotes.ipa
+
+      - name: Use the app like a person on the Simulator
+        run: embody smoke
+
+      - name: Fold, unfold and rotate a real iPhone Duo
+        if: vars.DUO_CHECK != 'false'
+        run: embody duo
+
+      - name: Release the Mac
+        if: always() && env.LEASE_ID
+        run: embody release
+
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: embody-ios-${{ github.run_number }}
-          path: out/
-          if-no-files-found: ignore
+        with: { name: embody-ios, path: out/ }
