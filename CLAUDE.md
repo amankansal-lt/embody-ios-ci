@@ -10,7 +10,9 @@ ubuntu GitHub runner). Target: a GitHub Action (`uses: testmuai/embody-ios-ci@v1
 ## Stack
 - `app/`: sample SwiftUI app "Embody Notes" (sign in, add a note), XcodeGen `project.yml`, 4 unit tests, 1 UI test.
   Bundle `com.testmuai.embody.notes`, iOS 17+. Accessibility ids: email, password, signIn, newNote, addNote, signOut.
-- `ci/embody-ios-ci.sh`: the pipeline over the `lt-agent` CLI (agent-infra-mcp `packages/cli`, not on npm yet).
+- `ci/pipeline.mjs`: the pipeline on the published `@testmuai/embody-sdk` (`npm run ci`). Runs from an ubuntu GitHub runner.
+- `.github/workflows/embody-ios.yml`: the workflow (secrets LT_USERNAME / LT_ACCESS_KEY; vars EMBODY_API_URL, IPHONE_APP).
+- `ci/embody-ios-ci.sh`: older version over the `lt-agent` CLI (superseded).
 - `ci/smoke-steps.json`: the agentic smoke test (act steps), shared by Simulator and iPhone.
 
 ## Commands
@@ -31,6 +33,13 @@ EMBODY_APP_UPLOAD_URL=<stage realDevice upload URL> ci/embody-ios-ci.sh
 - `xcodebuild test-without-building`: 4 unit + 1 UI test passed, 108 s including the Simulator cold boot.
 - MCP simulator boot/install/launch + act with target simulator: signed in and added a note; `look` showed it.
 - file_transfer pull of the IPA back (out/EmbodyNotes.ipa).
+
+## Proven (2026-12-22, stage, `node ci/pipeline.mjs` with a stage trial token, lease lse-desktop-macos-01MAF0VFXXCQ9NSYKH4P40PQY1)
+- End to end green in 520 s: lease 259 s (cold; 69 s on the run before), upload 1.7 s, build-for-testing 51 s,
+  XCTest 5 passed 120 s, unsigned IPA 10.8 s, Simulator smoke (sign in + add note) 75.8 s, video URL returned, released.
+- Trial leases are capped at ttl 1800 s (ttl_seconds must be between 60 and 1800).
+- SDK finding: `ui.act` on a Mac/Simulator only takes SDK steps ({tap:'@e3'}, {fill:[ref,text]}), not selectors;
+  the pipeline resolves `id=` selectors itself from `ui.snapshot` (ref.id).
 
 ## Open / not proven
 - Real iPhone: needs the IPA in LambdaTest app storage (lt://) or a public https URL; the upload needs the user's key.
