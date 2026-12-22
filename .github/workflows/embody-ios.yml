@@ -41,8 +41,8 @@ jobs:
 
       - name: Install the Embody SDK
         run: |
-          npm install --no-save --no-audit --no-fund @testmuai/embody-sdk@0.1.0
           mkdir -p .embody out
+          npm install --prefix .embody --no-save --no-audit --no-fund @testmuai/embody-sdk@0.1.0
           # Shared helpers for the steps below: open the lease, run a shell command on it, drive a screen by element id.
           cat > .embody/lib.mjs <<'EOF'
           import { Client } from '@testmuai/embody-sdk';
@@ -161,20 +161,55 @@ jobs:
           if (!seen.ok) { console.log(`"${SMOKE_EXPECT}" not on screen`); process.exit(1); }
           EOF
 
-      - name: Smoke test on a real iPhone
-        if: vars.IPHONE_APP != ''
+      - name: Real iPhone Duo check (fold, unfold, rotate)
+        if: vars.DUO_CHECK != 'false'
         env:
-          IPHONE_APP: ${{ vars.IPHONE_APP }}
+          IPHONE_APP: ${{ vars.IPHONE_APP }}   # optional lt:// or https IPA: installed and smoke-tested in every posture
         run: |
           node --input-type=module <<'EOF'
           import { appendFileSync, writeFileSync } from 'node:fs';
           import { client, drive } from './.embody/lib.mjs';
-          const phone = await client.leases.create({ template: 'real-ios', app: process.env.IPHONE_APP, ttlSeconds: 900 });
+          const { IPHONE_APP, BUNDLE_ID, SMOKE_STEPS, GITHUB_STEP_SUMMARY } = process.env;
+          let phone;
           try {
-            await phone.apps.launch(process.env.BUNDLE_ID);
-            await drive(phone, JSON.parse(process.env.SMOKE_STEPS), 'screen');
-            writeFileSync('out/iphone.jpg', (await phone.screen.screenshot()).data);
-            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `| Smoke test on a real iPhone (${phone.id}) | Passed |\n`);
+            phone = await client.leases.create({
+              template: 'real-ios', device: 'iPhone Duo', ttlSeconds: 900, waitTimeoutMs: 600_000,
+              name: `ci duo ${process.env.GITHUB_REPOSITORY} #${process.env.GITHUB_RUN_NUMBER}`,
+              ...(IPHONE_APP ? { app: IPHONE_APP } : {}),
+            });
+          } catch (err) {
+            if (err.code !== 'NOT_IN_PLAN') throw err;
+            console.log(`skipped: ${err.message}`);
+            appendFileSync(GITHUB_STEP_SUMMARY, '| iPhone Duo | Skipped: not in your Embody plan (needs Builder or above) |\n');
+            process.exit(0);
+          }
+          const rows = [];
+          try {
+            if (IPHONE_APP) {
+              await phone.apps.launch(BUNDLE_ID);
+              await drive(phone, JSON.parse(SMOKE_STEPS), 'screen');
+            } else {
+              await phone.apps.launch('com.apple.mobilesafari');
+            }
+            const postures = [
+              ['folded-portrait', { fold: 'folded', orientation: 'portrait' }],
+              ['unfolded-portrait', { fold: 'unfolded', orientation: 'portrait' }],
+              ['unfolded-landscape', { fold: 'unfolded', orientation: 'landscape' }],
+              ['folded-landscape', { fold: 'folded', orientation: 'landscape' }],
+            ];
+            for (const [name, posture] of postures) {
+              const got = await phone.screen.setPosture(posture);
+              await new Promise((r) => setTimeout(r, 1500));
+              const shot = await phone.screen.screenshot();
+              writeFileSync(`out/duo-${name}.jpg`, shot.data);
+              const ok = got.fold === posture.fold && got.orientation === posture.orientation;
+              rows.push(ok);
+              console.log(`${name}: fold=${got.fold} orientation=${got.orientation} screen=${shot.width}x${shot.height}`);
+            }
+            await phone.screen.setPosture({ fold: 'folded', orientation: 'portrait' });
+            const passed = rows.every(Boolean);
+            appendFileSync(GITHUB_STEP_SUMMARY, `| iPhone Duo ${phone.view.os_version ?? ''}: ${IPHONE_APP ? 'app smoke + ' : ''}4 postures | ${passed ? 'Passed' : 'Failed'} |\n`);
+            if (!passed) process.exit(1);
           } finally {
             await phone.release().catch(() => undefined);
           }
