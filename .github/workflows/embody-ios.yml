@@ -3,32 +3,193 @@ name: iOS CI on TestMu Embody
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 concurrency:
   group: embody-ios-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The runner only orchestrates: Xcode, the Simulator and the iPhone are Embody machines.
+  EMBODY_API_URL: ${{ vars.EMBODY_API_URL || 'https://embody-api.lambdatest.com' }}
+  LT_USERNAME: ${{ secrets.LT_USERNAME }}
+  LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
+  MAC_TEMPLATE: macos-tahoe
+  SIM_DEVICE: iPhone 17 Pro
+  SCHEME: EmbodyNotes
+  BUNDLE_ID: com.testmuai.embody.notes
+  # The agentic smoke test: run on the Simulator, and on a real iPhone when vars.IPHONE_APP is set.
+  SMOKE_STEPS: >-
+    [{"tap":"id=email","type":"dev@testmu.ai"},
+     {"tap":"id=password","type":"secret1"},
+     {"tap":"id=signIn"},
+     {"tap":"id=newNote","type":"Built and tested on Embody"},
+     {"tap":"id=addNote"}]
+  SMOKE_EXPECT: Built and tested on Embody
+
 jobs:
   build-and-test:
-    # The runner only orchestrates: Xcode, the Simulator and the iPhone are Embody machines.
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci || npm install
-      - name: Build on a cloud Mac, test on the iOS Simulator, agentic smoke test
+
+      - name: Install the Embody SDK
+        run: |
+          npm install --no-save --no-audit --no-fund @testmuai/embody-sdk@0.1.0
+          mkdir -p .embody out
+          # Shared helpers for the steps below: open the lease, run a shell command on it, drive a screen by element id.
+          cat > .embody/lib.mjs <<'EOF'
+          import { Client } from '@testmuai/embody-sdk';
+          export const client = new Client();
+          export const lease = () => client.leases.get(process.env.LEASE_ID);
+          export async function sh(l, command, timeoutSeconds = 900) {
+            const r = await l.process.exec(command, { timeoutSeconds });
+            const output = `${r.stdout}\n${r.stderr}`.trim();
+            if (r.exit_code !== 0 || r.timed_out) {
+              console.log(output.split('\n').slice(-60).join('\n'));
+              throw new Error(`exit ${r.exit_code}${r.timed_out ? ' (timed out)' : ''}: ${command.slice(0, 100)}`);
+            }
+            return r.stdout;
+          }
+          export async function drive(l, steps, target) {
+            for (const [i, step] of steps.entries()) {
+              const [by, value] = step.tap.split('=');
+              const { refs } = await l.ui.snapshot({ target });
+              const ref = refs.find((r) => (by === 'id' ? r.id === value || r.id.endsWith('/' + value) : r.text === value));
+              if (!ref) throw new Error(`smoke step ${i}: no element ${step.tap}`);
+              const [x1, y1, x2, y2] = ref.bounds;
+              await l.input.tap(Math.round((x1 + x2) / 2), Math.round((y1 + y2) / 2), { target });
+              if (step.type) await l.input.type(step.type, { target });
+            }
+          }
+          EOF
+
+      - name: Lease a cloud Mac
+        run: |
+          node --input-type=module <<'EOF'
+          import { appendFileSync } from 'node:fs';
+          import { client, sh } from './.embody/lib.mjs';
+          const mac = await client.leases.create({
+            template: process.env.MAC_TEMPLATE, ttlSeconds: 1800, idleTimeoutSeconds: 1200,
+            name: `ci ${process.env.GITHUB_REPOSITORY} #${process.env.GITHUB_RUN_NUMBER}`, labels: { ci: 'github-actions' },
+          });
+          const home = (await sh(mac, 'echo $HOME')).trim();
+          appendFileSync(process.env.GITHUB_ENV, `LEASE_ID=${mac.id}\nWORK=${home}/ci\n`);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## iOS CI on TestMu Embody\n\n| Step | Result |\n|---|---|\n| Cloud Mac | ${mac.id} |\n`);
+          console.log(`leased ${mac.id}`);
+          EOF
+
+      - name: Upload source
+        run: |
+          tar -czf .embody/src.tgz app
+          node --input-type=module <<'EOF'
+          import { readFileSync } from 'node:fs';
+          import { lease, sh } from './.embody/lib.mjs';
+          const mac = await lease(), work = process.env.WORK;
+          await sh(mac, `rm -rf ${work} && mkdir -p ${work}`);
+          await mac.fs.write(`${work}/src.tgz`, readFileSync('.embody/src.tgz'));
+          await sh(mac, `cd ${work} && tar -xzf src.tgz`);
+          EOF
+
+      - name: Xcode build for testing
+        run: |
+          node --input-type=module <<'EOF'
+          import { lease, sh } from './.embody/lib.mjs';
+          const { WORK, SCHEME, SIM_DEVICE } = process.env;
+          const mac = await lease();
+          console.log(await sh(mac, 'xcodebuild -version'));
+          await sh(mac, `cd ${WORK}/app && xcodebuild -project ${SCHEME}.xcodeproj -scheme ${SCHEME} -derivedDataPath ${WORK}/dd ` +
+            `-destination 'platform=iOS Simulator,name=${SIM_DEVICE}' CODE_SIGNING_ALLOWED=NO -quiet build-for-testing`);
+          EOF
+
+      - name: XCTest on the iOS Simulator
+        run: |
+          node --input-type=module <<'EOF'
+          import { appendFileSync } from 'node:fs';
+          import { lease, sh } from './.embody/lib.mjs';
+          const { WORK, SCHEME, SIM_DEVICE } = process.env;
+          const mac = await lease();
+          await sh(mac, `cd ${WORK}/app && xcodebuild -project ${SCHEME}.xcodeproj -scheme ${SCHEME} -derivedDataPath ${WORK}/dd ` +
+            `-destination 'platform=iOS Simulator,name=${SIM_DEVICE}' -resultBundlePath ${WORK}/tests.xcresult ` +
+            `CODE_SIGNING_ALLOWED=NO -quiet test-without-building`, 1500);
+          const s = JSON.parse(await sh(mac, `xcrun xcresulttool get test-results summary --path ${WORK}/tests.xcresult --compact`));
+          console.log(`${s.result}: ${s.passedTests} passed, ${s.failedTests} failed, ${s.skippedTests} skipped`);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, `| XCTest on ${SIM_DEVICE} | ${s.result}: ${s.passedTests} passed, ${s.failedTests} failed |\n`);
+          if (s.result !== 'Passed') process.exit(1);
+          EOF
+
+      - name: Archive an unsigned IPA
+        run: |
+          node --input-type=module <<'EOF'
+          import { writeFileSync } from 'node:fs';
+          import { lease, sh } from './.embody/lib.mjs';
+          const { WORK, SCHEME } = process.env;
+          const mac = await lease();
+          await sh(mac, `cd ${WORK}/app && xcodebuild -project ${SCHEME}.xcodeproj -scheme ${SCHEME} -configuration Release ` +
+            `-destination generic/platform=iOS -archivePath ${WORK}/app.xcarchive CODE_SIGNING_ALLOWED=NO -quiet archive && ` +
+            `cd ${WORK} && rm -rf Payload && mkdir Payload && cp -R app.xcarchive/Products/Applications/${SCHEME}.app Payload/ && ` +
+            `zip -qry ${SCHEME}.ipa Payload`);
+          const ipa = await mac.fs.read(`${WORK}/${SCHEME}.ipa`);
+          writeFileSync(`out/${SCHEME}.ipa`, ipa);
+          console.log(`${SCHEME}.ipa ${(ipa.length / 1024).toFixed(1)} KB`);
+          EOF
+
+      - name: Agentic smoke test on the Simulator
+        run: |
+          node --input-type=module <<'EOF'
+          import { appendFileSync, writeFileSync } from 'node:fs';
+          import { lease, drive } from './.embody/lib.mjs';
+          const { WORK, SCHEME, SIM_DEVICE, BUNDLE_ID, SMOKE_STEPS, SMOKE_EXPECT } = process.env;
+          const mac = await lease();
+          const sim = await mac.simulator.boot({ device: SIM_DEVICE });
+          await mac.simulator.install(`${WORK}/dd/Build/Products/Debug-iphonesimulator/${SCHEME}.app`);
+          await mac.startRecording({ view: 'simulator' }).catch(() => undefined);
+          await mac.simulator.launch(BUNDLE_ID);
+          await mac.ui.wait({ text: 'Sign in', timeout_ms: 15000 }, { target: 'simulator' });
+          await drive(mac, JSON.parse(SMOKE_STEPS), 'simulator');
+          const seen = await mac.ui.wait({ text: SMOKE_EXPECT, timeout_ms: 10000 }, { target: 'simulator' });
+          writeFileSync('out/simulator.jpg', (await mac.screen.screenshot({ target: 'simulator' })).data);
+          const video = await mac.stopRecording().catch(() => undefined);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+            `| Smoke test on ${sim.name} iOS ${sim.os_version} | ${seen.ok ? 'Passed' : 'Failed'}${video?.url ? ` ([video](${video.url}))` : ''} |\n`);
+          if (!seen.ok) { console.log(`"${SMOKE_EXPECT}" not on screen`); process.exit(1); }
+          EOF
+
+      - name: Smoke test on a real iPhone
+        if: vars.IPHONE_APP != ''
         env:
-          LT_USERNAME: ${{ secrets.LT_USERNAME }}
-          LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
-          EMBODY_API_URL: ${{ vars.EMBODY_API_URL }}   # empty = prod (https://embody-api.lambdatest.com)
-          IPHONE_APP: ${{ vars.IPHONE_APP }}           # optional lt:// or https IPA for a real-iPhone smoke test
-        run: npm run ci
-      - name: Keep the IPA, screenshot and summary
+          IPHONE_APP: ${{ vars.IPHONE_APP }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { appendFileSync, writeFileSync } from 'node:fs';
+          import { client, drive } from './.embody/lib.mjs';
+          const phone = await client.leases.create({ template: 'real-ios', app: process.env.IPHONE_APP, ttlSeconds: 900 });
+          try {
+            await phone.apps.launch(process.env.BUNDLE_ID);
+            await drive(phone, JSON.parse(process.env.SMOKE_STEPS), 'screen');
+            writeFileSync('out/iphone.jpg', (await phone.screen.screenshot()).data);
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `| Smoke test on a real iPhone (${phone.id}) | Passed |\n`);
+          } finally {
+            await phone.release().catch(() => undefined);
+          }
+          EOF
+
+      - name: Release the Mac
+        if: always() && env.LEASE_ID != ''
+        run: |
+          node --input-type=module <<'EOF'
+          import { lease } from './.embody/lib.mjs';
+          await (await lease()).release();
+          console.log(`released ${process.env.LEASE_ID}`);
+          EOF
+
+      - name: Keep the IPA and screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:

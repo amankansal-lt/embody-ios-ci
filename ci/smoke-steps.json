@@ -1,7 +1,0 @@
-[
-  {"action": "type", "selector": "id=email", "text": "dev@testmu.ai"},
-  {"action": "type", "selector": "id=password", "text": "secret1", "sensitive": true},
-  {"action": "tap", "selector": "id=signIn"},
-  {"action": "type", "selector": "id=newNote", "text": "Built and tested on Embody"},
-  {"action": "tap", "selector": "id=addNote"}
-]

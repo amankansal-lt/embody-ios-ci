@@ -15,4 +15,5 @@ On every PR it:
 Repo secrets: `LT_USERNAME`, `LT_ACCESS_KEY` (your TestMu / LambdaTest credentials).
 Optional repo variables: `EMBODY_API_URL` (empty = prod), `IPHONE_APP` (`lt://` or https IPA for a real-iPhone smoke test).
 
-Run locally: `npm install && LT_USERNAME=… LT_ACCESS_KEY=… npm run ci`
+Everything is in `.github/workflows/embody-ios.yml`: each stage is its own step, driving the lease through the
+SDK. The lease id passes between steps in `GITHUB_ENV`, and the last step always releases the Mac.
