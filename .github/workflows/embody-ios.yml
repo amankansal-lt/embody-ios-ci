@@ -12,6 +12,7 @@ env:
   LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
   EMBODY_API_URL: ${{ vars.EMBODY_API_URL || 'https://embody-api.lambdatest.com' }}
   EMBODY_DASHBOARD_URL: ${{ vars.EMBODY_DASHBOARD_URL || 'https://embody.lambdatest.com' }}
+  APP_UPLOAD_URL: ${{ vars.APP_UPLOAD_URL || 'https://manual-api.lambdatest.com/app/upload/realDevice' }}
   XCODEBUILD: cd ~/ci/app && xcodebuild -scheme EmbodyNotes -derivedDataPath ~/ci/dd CODE_SIGNING_ALLOWED=NO -quiet
   SIMULATOR: -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 
@@ -66,8 +67,20 @@ jobs:
           const tap = async (m, id, target) => {
             const ref = (await m.ui.snapshot({ target })).refs.find((r) => r.id === id);
             if (!ref) throw new Error(`no element id=${id}`);
+            if (m.kind === 'real-ios') return m.ui.act([{ tap: ref.ref }]);  // the phone resolves its own refs
             const [x1, y1, x2, y2] = ref.bounds;
             await m.input.tap(Math.round((x1 + x2) / 2), Math.round((y1 + y2) / 2), { target });
+          };
+          // Puts the IPA in LambdaTest app storage; real phones install its lt:// id (re-signed for the phone).
+          const uploadApp = async (file) => {
+            const form = new FormData();
+            form.append('appFile', new Blob([readFileSync(file)]), 'EmbodyNotes.ipa');
+            form.append('name', `EmbodyNotes ${env.GITHUB_SHA?.slice(0, 7) ?? ''}`);
+            const auth = Buffer.from(`${env.LT_USERNAME}:${env.LT_ACCESS_KEY}`).toString('base64');
+            const res = await fetch(env.APP_UPLOAD_URL, { method: 'POST', headers: { authorization: `Basic ${auth}` }, body: form });
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok || !body.app_url) throw new Error(`app upload: HTTP ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
+            return body.app_url;
           };
           const signInAndAddNote = async (m, target) => {
             for (const [id, text] of [['email', 'dev@testmu.ai'], ['password', 'secret1'], ['signIn'],
@@ -103,19 +116,30 @@ jobs:
             note(`| Smoke test, ${sim.name} iOS ${sim.os_version} | ${ok ? 'Passed' : 'Failed'} |`);
             if (!ok) process.exit(1);
           } else if (cmd === 'duo') {
-            const phone = await client.leases.create({ template: 'real-ios', device: 'iPhone Duo', ttlSeconds: 900,
+            const app = await uploadApp('out/EmbodyNotes.ipa');
+            console.log(`uploaded the IPA: ${app}`);
+            const phone = await client.leases.create({ template: 'real-ios', device: 'iPhone Duo', app, ttlSeconds: 900,
               name: `ci duo ${env.GITHUB_REPOSITORY} #${env.GITHUB_RUN_NUMBER}` })
               .catch((e) => { if (e.code !== 'NOT_IN_PLAN') throw e; });
             if (!phone) { note('| Real iPhone Duo | Skipped: not in your plan |'); process.exit(0); }
             await opened(phone, 'iPhone Duo');
             try {
-              await phone.apps.launch('com.apple.mobilesafari');
-              for (const fold of ['folded', 'unfolded']) for (const orientation of ['portrait', 'landscape']) {
-                const got = await phone.screen.setPosture({ fold, orientation });
+              await phone.apps.launch('com.testmuai.embody.notes');
+              await phone.ui.wait({ text: 'Sign in', timeout_ms: 20000 });
+              const ok = await signInAndAddNote(phone);
+              writeFileSync('out/duo-app.jpg', (await phone.screen.screenshot()).data);
+              note(`| App on a real iPhone Duo iOS ${phone.view.os_version ?? ''} | ${ok ? 'Passed' : 'Failed'} |`);
+              if (!ok) process.exitCode = 1;
+              // Fold only where the lease says the phone can (capabilities.fold); rotation everywhere.
+              const folds = phone.capabilities.fold ? ['folded', 'unfolded'] : [undefined];
+              if (!phone.capabilities.fold) note('| Real iPhone Duo, fold | Not available on this server yet |');
+              for (const fold of folds) for (const orientation of ['portrait', 'landscape', 'portrait']) {
+                const got = await phone.screen.setPosture(fold ? { fold, orientation } : { orientation });
                 await new Promise((r) => setTimeout(r, 1500));
-                writeFileSync(`out/duo-${fold}-${orientation}.jpg`, (await phone.screen.screenshot()).data);
-                const ok = got.fold === fold && got.orientation === orientation;
-                note(`| Real iPhone Duo, ${fold} ${orientation} | ${ok ? 'Passed' : 'Failed'} |`);
+                const name = [fold, orientation].filter(Boolean).join(' ');
+                writeFileSync(`out/duo-${name.replace(' ', '-')}.jpg`, (await phone.screen.screenshot()).data);
+                const ok = got.orientation === orientation && (!fold || got.fold === fold);
+                note(`| App on the Duo, ${name} | ${ok ? 'Passed' : 'Failed'} |`);
                 if (!ok) process.exitCode = 1;
               }
             } finally { await close(phone, 'iPhone Duo'); }
