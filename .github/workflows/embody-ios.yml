@@ -15,14 +15,15 @@ env:
   APP_UPLOAD_URL: ${{ vars.APP_UPLOAD_URL || 'https://manual-api.lambdatest.com/app/upload/realDevice' }}
   XCODEBUILD: cd ~/ci/app && xcodebuild -scheme EmbodyNotes -derivedDataPath ~/ci/dd CODE_SIGNING_ALLOWED=NO -quiet
   SIMULATOR: -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
+  REAL_IPHONE: ${{ vars.REAL_IPHONE || 'iPhone 17' }}
 
 jobs:
   ios:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
 
       - name: Install the embody command
@@ -31,7 +32,7 @@ jobs:
           npm install --prefix .embody --no-save --silent @testmuai/embody-sdk@0.1.0
           cat > .embody/bin/embody <<'EOF'
           #!/usr/bin/env node
-          // embody lease <template> [device] | run <cmd> | put <file> <path> | get <path> <file> | smoke | duo | release
+          // embody lease <template> | run <cmd> | put <file> <path> | get <path> <file> | smoke | iphone | release
           import { createRequire } from 'node:module';
           import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
           const { Client } = await import(createRequire(import.meta.url).resolve('@testmuai/embody-sdk'));
@@ -115,34 +116,32 @@ jobs:
             writeFileSync('out/simulator.jpg', (await m.screen.screenshot({ target: 'simulator' })).data);
             note(`| Smoke test, ${sim.name} iOS ${sim.os_version} | ${ok ? 'Passed' : 'Failed'} |`);
             if (!ok) process.exit(1);
-          } else if (cmd === 'duo') {
+          } else if (cmd === 'iphone') {
             const app = await uploadApp('out/EmbodyNotes.ipa');
             console.log(`uploaded the IPA: ${app}`);
-            const phone = await client.leases.create({ template: 'real-ios', device: 'iPhone Duo', app, ttlSeconds: 900,
-              name: `ci duo ${env.GITHUB_REPOSITORY} #${env.GITHUB_RUN_NUMBER}` })
+            const phone = await client.leases.create({ template: 'real-ios', device: env.REAL_IPHONE, app, ttlSeconds: 900,
+              name: `ci iphone ${env.GITHUB_REPOSITORY} #${env.GITHUB_RUN_NUMBER}` })
               .catch((e) => { if (e.code !== 'NOT_IN_PLAN') throw e; });
-            if (!phone) { note('| Real iPhone Duo | Skipped: not in your plan |'); process.exit(0); }
-            await opened(phone, 'iPhone Duo');
+            if (!phone) { note(`| Real ${env.REAL_IPHONE} | Skipped: not in your plan |`); process.exit(0); }
+            const title = `Real ${phone.view.device ?? env.REAL_IPHONE}`;
+            await opened(phone, title);
             try {
               await phone.apps.launch('com.testmuai.embody.notes');
               await phone.ui.wait({ text: 'Sign in', timeout_ms: 20000 });
               const ok = await signInAndAddNote(phone);
-              writeFileSync('out/duo-app.jpg', (await phone.screen.screenshot()).data);
-              note(`| App on a real iPhone Duo iOS ${phone.view.os_version ?? ''} | ${ok ? 'Passed' : 'Failed'} |`);
+              writeFileSync('out/iphone.jpg', (await phone.screen.screenshot()).data);
+              note(`| Smoke test, ${title} iOS ${phone.view.os_version ?? ''} | ${ok ? 'Passed' : 'Failed'} |`);
               if (!ok) process.exitCode = 1;
-              // Fold only where the lease says the phone can (capabilities.fold); rotation everywhere.
-              const folds = phone.capabilities.fold ? ['folded', 'unfolded'] : [undefined];
-              if (!phone.capabilities.fold) note('| Real iPhone Duo, fold | Not available on this server yet |');
-              for (const fold of folds) for (const orientation of ['portrait', 'landscape', 'portrait']) {
-                const got = await phone.screen.setPosture(fold ? { fold, orientation } : { orientation });
+              // Foldable iPhones only: check the app keeps working folded and unfolded.
+              if (ok && phone.capabilities.fold) for (const fold of ['folded', 'unfolded']) {
+                await phone.screen.setPosture({ fold });
                 await new Promise((r) => setTimeout(r, 1500));
-                const name = [fold, orientation].filter(Boolean).join(' ');
-                writeFileSync(`out/duo-${name.replace(' ', '-')}.jpg`, (await phone.screen.screenshot()).data);
-                const ok = got.orientation === orientation && (!fold || got.fold === fold);
-                note(`| App on the Duo, ${name} | ${ok ? 'Passed' : 'Failed'} |`);
-                if (!ok) process.exitCode = 1;
+                const still = (await phone.ui.wait({ text: 'Built and tested on Embody', timeout_ms: 10000 })).ok;
+                writeFileSync(`out/iphone-${fold}.jpg`, (await phone.screen.screenshot()).data);
+                note(`| ${title}, ${fold} | ${still ? 'Passed' : 'Failed'} |`);
+                if (!still) process.exitCode = 1;
               }
-            } finally { await close(phone, 'iPhone Duo'); }
+            } finally { await close(phone, title); }
           } else if (cmd === 'release') {
             await close(await mac(), 'Cloud Mac');
           }
@@ -174,14 +173,14 @@ jobs:
       - name: Use the app like a person on the Simulator
         run: embody smoke
 
-      - name: Fold, unfold and rotate a real iPhone Duo
-        if: vars.DUO_CHECK != 'false'
-        run: embody duo
+      - name: Test the app on a real iPhone
+        if: vars.REAL_IPHONE != 'none'
+        run: embody iphone
 
       - name: Release the Mac
         if: always() && env.LEASE_ID
         run: embody release
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with: { name: embody-ios, path: out/ }

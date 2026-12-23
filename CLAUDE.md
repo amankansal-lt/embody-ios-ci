@@ -51,6 +51,13 @@ EMBODY_APP_UPLOAD_URL=<stage realDevice upload URL> ci/embody-ios-ci.sh
   under a parent package.json with "type": "commonjs" and exits 0 silently, so `.embody/package.json` says "type": "module".
 - First GitHub run (prod, run 51083262768): lease, build and XCTest succeeded; cancelled at the archive step by a newer push.
 
+## Proven (2026-12-23, prod, GitHub run 51333349855, PR #2 head)
+- All green, no warnings, 3 min 30 s end to end: lease Mac 1 s (pre-started), upload 1 s, build 10 s, XCTest 92 s,
+  archive 9 s, Simulator smoke 61 s, real iPhone 17 (upload IPA, install, sign in, add note) 16 s, release 1 s.
+- Real-device step now defaults to vars.REAL_IPHONE || 'iPhone 17'; fold checked only when capabilities.fold.
+  The Duo rotation check was dropped: prod refuses rotation (the app stays 375x667) until MB #8227 ships.
+- Actions on v7 (Node 24) remove the Node 20 deprecation warning.
+
 ## Open / not proven
 - Real iPhone: needs the IPA in LambdaTest app storage (lt://) or a public https URL; the upload needs the user's key.
   Not yet run. Unknown: whether the resigner accepts an UNSIGNED IPA (fallback: dev cert + profile as CI secrets,
